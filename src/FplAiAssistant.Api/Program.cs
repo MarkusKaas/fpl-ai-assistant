@@ -1,3 +1,4 @@
+using FplAiAssistant.Api;
 using FplAiAssistant.Api.Data;
 using FplAiAssistant.Api.Endpoints;
 using FplAiAssistant.Api.Services;
@@ -9,12 +10,18 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Default") ?? "Data Source=fplai.db";
 builder.Services.AddDbContext<FplDbContext>(options => options.UseSqlite(connectionString));
 
-// --- Data ingestion (typed HttpClient calling the public FPL API) ---
-builder.Services.AddHttpClient<IFplDataService, FplDataService>(client =>
+// --- Shared FPL API client configuration ---
+// All five typed HttpClients that call the public FPL API use the same User-Agent
+// and timeout. Extracting this to a local function means a single edit propagates
+// to every registration, and the actual registrations read as a clean list.
+void ConfigureFplClient(HttpClient client)
 {
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("FplAiAssistant/1.0 (portfolio project)");
-    client.Timeout = TimeSpan.FromSeconds(30);
-});
+    client.DefaultRequestHeaders.UserAgent.ParseAdd(FplApiConstants.UserAgent);
+    client.Timeout = FplApiConstants.DefaultTimeout;
+}
+
+// --- Data ingestion (typed HttpClient calling the public FPL API) ---
+builder.Services.AddHttpClient<IFplDataService, FplDataService>(ConfigureFplClient);
 
 // --- Retrieval (pure logic, no external dependencies) ---
 builder.Services.AddScoped<IPlayerRetrievalService, PlayerRetrievalService>();
@@ -23,31 +30,15 @@ builder.Services.AddScoped<IPlayerRetrievalService, PlayerRetrievalService>();
 //     transfer/captain suggestions. Pulls from the same public FPL API as the
 //     data ingestion above, just different endpoints (entry, picks, fixtures). ---
 builder.Services.AddMemoryCache();
-builder.Services.AddHttpClient<IFplGameweekService, FplGameweekService>(client =>
-{
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("FplAiAssistant/1.0 (portfolio project)");
-    client.Timeout = TimeSpan.FromSeconds(30);
-});
-builder.Services.AddHttpClient<IFplFixtureService, FplFixtureService>(client =>
-{
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("FplAiAssistant/1.0 (portfolio project)");
-    client.Timeout = TimeSpan.FromSeconds(30);
-});
-builder.Services.AddHttpClient<IFplTeamService, FplTeamService>(client =>
-{
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("FplAiAssistant/1.0 (portfolio project)");
-    client.Timeout = TimeSpan.FromSeconds(30);
-});
+builder.Services.AddHttpClient<IFplGameweekService, FplGameweekService>(ConfigureFplClient);
+builder.Services.AddHttpClient<IFplFixtureService, FplFixtureService>(ConfigureFplClient);
+builder.Services.AddHttpClient<IFplTeamService, FplTeamService>(ConfigureFplClient);
 builder.Services.AddScoped<ISquadAnalysisService, SquadAnalysisService>();
 
 // --- League comparison: standings for a classic mini-league plus the same
 //     squad-value/bank/captain signals as the single-team dashboard, so a
 //     group of friends can see not just who's ahead but why. ---
-builder.Services.AddHttpClient<IFplLeagueService, FplLeagueService>(client =>
-{
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("FplAiAssistant/1.0 (portfolio project)");
-    client.Timeout = TimeSpan.FromSeconds(30);
-});
+builder.Services.AddHttpClient<IFplLeagueService, FplLeagueService>(ConfigureFplClient);
 builder.Services.AddScoped<ILeagueAnalysisService, LeagueAnalysisService>();
 
 // --- Advice generation: use Azure OpenAI only if it's actually configured,
