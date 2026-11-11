@@ -90,6 +90,9 @@ curl -X POST http://localhost:5000/api/data/refresh
 # List top-form midfielders
 curl "http://localhost:5000/api/players?position=Midfielder&take=5"
 
+# Filter by minimum total points and maximum price (budget differentials)
+curl "http://localhost:5000/api/players?position=Midfielder&minPoints=60&maxPrice=6.0&take=10"
+
 # Ask a question (uses the offline generator unless Azure OpenAI is configured)
 curl -X POST http://localhost:5000/api/advice \
   -H "Content-Type: application/json" \
@@ -243,7 +246,9 @@ Being upfront about the corners cut to keep this a weekend-sized project:
 - A clean service-layer architecture with interfaces, dependency injection,
   and a graceful fallback pattern (Azure OpenAI ↔ offline mock)
 - EF Core + SQLite for persistence, `IMemoryCache` for short-lived caching of
-  third-party API responses that don't need a database
+  third-party API responses that don't need a database (bootstrap data,
+  gameweek info, manager profiles — all cached with a 15-minute TTL to avoid
+  redundant round-trips when comparing a 30-team league)
 - A minimal API surface with clear, documented endpoints
 - A small dependency-free HTML/CSS/JS frontend served as static files —
   proof the backend is usable end-to-end, not just via `curl`
