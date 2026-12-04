@@ -93,6 +93,13 @@ curl "http://localhost:5000/api/players?position=Midfielder&take=5"
 # Filter by minimum total points and maximum price (budget differentials)
 curl "http://localhost:5000/api/players?position=Midfielder&minPoints=60&maxPrice=6.0&take=10"
 
+# Search by name, and sort by points-per-million (also: form, points, price, owned)
+curl "http://localhost:5000/api/players?search=salah"
+curl "http://localhost:5000/api/players?position=Defender&sort=value&take=10"
+
+# How much player data is loaded, and when it was last refreshed
+curl http://localhost:5000/api/data/status
+
 # Ask a question (uses the offline generator unless Azure OpenAI is configured)
 curl -X POST http://localhost:5000/api/advice \
   -H "Content-Type: application/json" \
@@ -124,7 +131,9 @@ points, and fixture ease over the lookahead window. That score picks the
 suggested captain (highest score in the starting XI), drives transfer
 suggestions (the weakest starters, matched against same-position players not
 already in the squad, priced within the actual sale price + money in the
-bank, only ever suggested if the replacement scores strictly higher), and
+bank, never breaking FPL's 3-players-per-club rule, never suggesting the same
+incoming player twice, and only ever suggested if the replacement scores
+strictly higher), and
 picks a suggested starting XI: it brute-forces the 8 formations that are
 legal in FPL (e.g. 3-4-3, 4-4-2, 4-5-1, 5-3-2...) against the manager's full
 15, and returns whichever shape maximises total score, independent of any
@@ -141,8 +150,11 @@ tested (`SquadAnalysisServiceTests`) with no external calls needed to test it.
 fetches each manager's entry info and current picks (one call pair per team,
 capped at 30 teams) to build a comparison table: rank and rank movement since
 last gameweek, total and gameweek points, squad value, money in the bank, and
-who they captained — plus three quick highlights (top scorer this gameweek,
-most valuable squad, biggest climber). Aggregation is pure logic in
+who they captained, and how far each manager is behind the leader — plus
+highlights (top scorer this gameweek, most valuable squad, biggest climber,
+the league's average gameweek score and its most popular captain). Teams are
+fetched at most six at a time, and manager data is cached briefly, so opening
+a league doesn't flood the FPL API. Aggregation is pure logic in
 `LeagueAnalysisService`, unit tested the same way as the single-team
 dashboard; a team whose data can't be loaded (private profile, transient
 error) is silently left out rather than failing the whole comparison.
@@ -177,11 +189,16 @@ environment variables / App Service configuration when deployed:
 
 ```bash
 cd src/FplAiAssistant.Api
-dotnet user-secrets init
+# The project already has a UserSecretsId, so no `user-secrets init` is needed.
 dotnet user-secrets set "AzureOpenAI:Endpoint" "https://<your-resource>.openai.azure.com/"
 dotnet user-secrets set "AzureOpenAI:ApiKey" "<your-key>"
 dotnet user-secrets set "AzureOpenAI:DeploymentName" "<your-deployment-name>"
 ```
+
+Answers are capped at ~300 tokens with a low temperature for consistent,
+factual replies. If Azure OpenAI is unreachable or errors (quota, outage,
+wrong deployment name), the request is answered by the offline generator
+instead of failing. The dashboard labels those answers "Offline answer".
 
 ## Tests
 
@@ -189,11 +206,17 @@ dotnet user-secrets set "AzureOpenAI:DeploymentName" "<your-deployment-name>"
 dotnet test
 ```
 
-The test suite covers `PlayerRetrievalService` — the retrieval/scoring logic
-that decides which players get shown to the model. It's deliberately isolated
-from the database, the FPL API, and Azure OpenAI, so the tests run instantly
-and need no network access or credentials — which is also why they're safe to
-run in CI on every push (see `.github/workflows/ci.yml`).
+The suite covers the pure logic that every answer depends on:
+
+- `PlayerRetrievalServiceTests`: which players get shown to the model.
+- `SquadAnalysisServiceTests`: captain, transfer and lineup suggestions.
+- `LeagueAnalysisServiceTests`: the league comparison and history chart data.
+- `RulesAndEdgeCaseTests`: FPL rules and regressions. These cover the 3-per-club limit, no duplicate transfer targets, whole-word position detection ("mid-priced forward" is a forward question), explicit price caps ("under £6m"), league gap/average/most-captained, and locale-safe price formatting.
+
+It's deliberately isolated from the database, the FPL API and Azure OpenAI,
+so the tests run instantly and need no network access or credentials. That
+is also why they're safe to run in CI on every push (see
+`.github/workflows/ci.yml`, which also uploads test results and coverage).
 
 ## Known limitations / what I'd do next
 
@@ -206,8 +229,12 @@ Being upfront about the corners cut to keep this a weekend-sized project:
   it's fast, free, fully explainable, and good enough for this dataset size —
   but a natural next step would be embedding player data and using a proper
   vector similarity search, which is also on the AI-200 exam syllabus.
-- **No auth, no rate limiting.** Fine for a local/portfolio demo, not for a
-  public deployment.
+- **No auth.** There is per-IP rate limiting on the endpoints that call the FPL
+  API (`RateLimiting` in `appsettings.json`) and on data refresh, but no user
+  accounts, so it's fine for a local/portfolio demo, not a public deployment.
+- **Schema is created with `EnsureCreated()`, not migrations.** Model changes
+  (like the new `Position` index) only apply to a fresh database file. Delete
+  `fplai*.db` and click "Refresh player data" to pick them up.
 - **`/api/advice` doesn't yet use fixture/gameweek context** — its answers are
   based on season stats only. The dashboard's transfer/captain suggestions do
   factor in upcoming fixture difficulty; wiring that same signal into the
@@ -222,7 +249,8 @@ Being upfront about the corners cut to keep this a weekend-sized project:
   slots for that team.
 - **Transfer suggestions are single-player, same-position swaps** — they
   don't model chip strategy (Wildcard, Free Hit, Bench Boost) or multi-player
-  moves, and don't check the "max 3 players from one club" squad rule.
+  moves. They do respect budget, position and the "max 3 players from one
+  club" rule.
 - **The suggested lineup optimises total blended score, not expected points**
   — it doesn't know about the captain's points multiplier, so in rare cases
   a marginal formation change that "should" help can look like a wash.
