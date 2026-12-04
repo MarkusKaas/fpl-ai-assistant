@@ -3,6 +3,9 @@ bin/
 obj/
 *.user
 *.suo
+TestResults/
+*.trx
+coverage*.xml
 
 ## SQLite runtime database (generated on first run, not source)
 *.db
@@ -12,6 +15,10 @@ obj/
 ## Local secrets — never commit real keys, use dotnet user-secrets or env vars
 appsettings.Local.json
 **/appsettings.Development.json
+.env
+
+## Personal documents generated outside this project — not part of the repo
+Claude outputs/
 
 ## IDE
 .vs/
