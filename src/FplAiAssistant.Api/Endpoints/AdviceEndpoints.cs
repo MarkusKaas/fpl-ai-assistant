@@ -1,7 +1,6 @@
 using FplAiAssistant.Api.Data;
 using FplAiAssistant.Api.Models;
 using FplAiAssistant.Api.Services;
-using Microsoft.EntityFrameworkCore;
 
 namespace FplAiAssistant.Api.Endpoints;
 
@@ -14,28 +13,32 @@ public static class AdviceEndpoints
             FplDbContext db,
             IPlayerRetrievalService retrieval,
             IAdviceGenerator generator,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(request.Question))
+            var question = request.Question?.Trim() ?? string.Empty;
+
+            if (question.Length == 0)
                 return Results.BadRequest(new { error = "Question must not be empty." });
 
-            if (request.Question.Length > 500)
-                return Results.BadRequest(new { error = "Question must be 500 characters or fewer." });
+            if (question.Length > AdviceRequest.MaxQuestionLength)
+                return Results.BadRequest(new { error = $"Question must be {AdviceRequest.MaxQuestionLength} characters or fewer." });
 
-            var pool = await db.Players.Include(p => p.Team).ToListAsync(ct);
+            var pool = await EndpointHelpers.LoadPlayerPoolAsync(db, ct);
             if (pool.Count == 0)
             {
-                return Results.Conflict(new
-                {
-                    error = "No player data loaded yet. Call POST /api/data/refresh first.",
-                });
+                return EndpointHelpers.NoPlayerData();
             }
 
-            var context = retrieval.Retrieve(request.Question, pool);
-            var answer = await generator.GenerateAsync(request.Question, context, ct);
+            var context = retrieval.Retrieve(question, pool);
+            var answer = await generator.GenerateAsync(question, context, ct);
+
+            loggerFactory.CreateLogger("Advice").LogInformation(
+                "Answered advice question with {Generator} using {PlayerCount} players as context",
+                generator.Name, context.Count);
 
             return Results.Ok(new AdviceResponse(
-                Question: request.Question,
+                Question: question,
                 Answer: answer,
                 ConsideredPlayers: context,
                 GeneratedBy: generator.Name
