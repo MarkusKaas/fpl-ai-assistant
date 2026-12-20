@@ -1,8 +1,6 @@
-using System.Text.Json;
 using FplAiAssistant.Api.Data;
 using FplAiAssistant.Api.Models;
 using FplAiAssistant.Api.Services;
-using Microsoft.EntityFrameworkCore;
 
 namespace FplAiAssistant.Api.Endpoints;
 
@@ -12,6 +10,11 @@ public static class LeagueEndpoints
     // public league could be thousands — and loading a league means one extra
     // HTTP call pair (entry + picks) per team, so this caps the blast radius.
     private const int MaxEntriesToCompare = 30;
+
+    // How many teams are fetched from FPL at once. Firing every team simultaneously
+    // (30 teams × 2 calls = 60 parallel requests per page load) is the fastest way to
+    // get rate-limited by the FPL API. A handful in flight keeps loads fast but polite.
+    private const int MaxConcurrentTeamLoads = 6;
 
     public static RouteGroupBuilder MapLeagueEndpoints(this RouteGroupBuilder group)
     {
@@ -25,58 +28,24 @@ public static class LeagueEndpoints
             ILeagueAnalysisService analysisService,
             CancellationToken ct) =>
         {
-            var pool = await db.Players.Include(p => p.Team).ToListAsync(ct);
+            var pool = await EndpointHelpers.LoadPlayerPoolAsync(db, ct);
             if (pool.Count == 0)
             {
-                return Results.Conflict(new
-                {
-                    error = "No player data loaded yet. Call POST /api/data/refresh first.",
-                });
+                return EndpointHelpers.NoPlayerData();
             }
 
-            FplLeagueStandingsDto standings;
-            try
-            {
-                standings = await leagueService.GetClassicLeagueStandingsAsync(leagueId, ct);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
-            {
-                return Results.NotFound(new
-                {
-                    error = $"Couldn't load FPL league {leagueId}. Double-check the league ID from your league's URL " +
-                            "(fantasy.premierleague.com/leagues/<id>/standings/c).",
-                });
-            }
+            var standings = await TryLoadStandingsAsync(leagueService, leagueId, ct);
+            if (standings is null) return LeagueNotFound(leagueId);
 
-            var entriesToLoad = standings.Standings.Results.Take(MaxEntriesToCompare).ToList();
-
-            // Fetch every team's entry info + current picks concurrently — one call
-            // pair per team is the whole cost of comparing a league. A single team
-            // failing (private profile, transient error) is swallowed so it just
-            // doesn't appear in the comparison, rather than failing the whole thing.
-            var loadTasks = entriesToLoad.Select(async result =>
+            var loaded = await LoadPerTeamAsync(standings, async (teamId, token) =>
             {
-                try
-                {
-                    var info = await teamService.GetEntryInfoAsync(result.Entry, ct);
-                    var (_, picks) = await teamService.GetCurrentPicksAsync(result.Entry, ct);
-                    return (TeamId: result.Entry, Info: info, Picks: (IReadOnlyList<FplPickDto>)picks);
-                }
-                catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
-                {
-                    return (TeamId: result.Entry, Info: (FplEntryInfoDto?)null, Picks: (IReadOnlyList<FplPickDto>?)null);
-                }
-            });
+                var info = await teamService.GetEntryInfoAsync(teamId, token);
+                var (_, picks) = await teamService.GetCurrentPicksAsync(teamId, token);
+                return (Info: info, Picks: (IReadOnlyList<FplPickDto>)picks);
+            }, ct);
 
-            var loaded = await Task.WhenAll(loadTasks);
-
-            var entryInfoByTeam = new Dictionary<int, FplEntryInfoDto>();
-            var picksByTeam = new Dictionary<int, IReadOnlyList<FplPickDto>>();
-            foreach (var (teamId, info, picks) in loaded)
-            {
-                if (info is not null) entryInfoByTeam[teamId] = info;
-                if (picks is not null) picksByTeam[teamId] = picks;
-            }
+            var entryInfoByTeam = loaded.ToDictionary(kv => kv.Key, kv => kv.Value.Info);
+            var picksByTeam = loaded.ToDictionary(kv => kv.Key, kv => kv.Value.Picks);
 
             var asOfGameweek = await gameweekService.GetCurrentSquadGameweekAsync(ct);
 
@@ -96,47 +65,18 @@ public static class LeagueEndpoints
             ILeagueAnalysisService analysisService,
             CancellationToken ct) =>
         {
-            FplLeagueStandingsDto standings;
-            try
-            {
-                standings = await leagueService.GetClassicLeagueStandingsAsync(leagueId, ct);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
-            {
-                return Results.NotFound(new
-                {
-                    error = $"Couldn't load FPL league {leagueId}. Double-check the league ID from your league's URL " +
-                            "(fantasy.premierleague.com/leagues/<id>/standings/c).",
-                });
-            }
+            var standings = await TryLoadStandingsAsync(leagueService, leagueId, ct);
+            if (standings is null) return LeagueNotFound(leagueId);
 
-            var entriesToLoad = standings.Standings.Results.Take(MaxEntriesToCompare).ToList();
-
-            // Same fan-out pattern as GET /{leagueId}: one call pair per team, concurrently,
-            // with per-team failures swallowed so one bad team doesn't sink the whole chart.
-            var loadTasks = entriesToLoad.Select(async result =>
+            var loaded = await LoadPerTeamAsync(standings, async (teamId, token) =>
             {
-                try
-                {
-                    var info = await teamService.GetEntryInfoAsync(result.Entry, ct);
-                    var history = await teamService.GetHistoryAsync(result.Entry, ct);
-                    return (TeamId: result.Entry, Info: info, History: history);
-                }
-                catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
-                {
-                    return (TeamId: result.Entry, Info: (FplEntryInfoDto?)null, History: (IReadOnlyList<FplGameweekHistoryDto>?)null);
-                }
-            });
+                var info = await teamService.GetEntryInfoAsync(teamId, token);
+                var history = await teamService.GetHistoryAsync(teamId, token);
+                return (Info: info, History: history);
+            }, ct);
 
-            var loaded = await Task.WhenAll(loadTasks);
-
-            var entryInfoByTeam = new Dictionary<int, FplEntryInfoDto>();
-            var historyByTeam = new Dictionary<int, IReadOnlyList<FplGameweekHistoryDto>>();
-            foreach (var (teamId, info, history) in loaded)
-            {
-                if (info is not null) entryInfoByTeam[teamId] = info;
-                if (history is not null) historyByTeam[teamId] = history;
-            }
+            var entryInfoByTeam = loaded.ToDictionary(kv => kv.Key, kv => kv.Value.Info);
+            var historyByTeam = loaded.ToDictionary(kv => kv.Key, kv => kv.Value.History);
 
             var crestUrlsByTeamId = await gameweekService.GetTeamCrestUrlsAsync(ct);
 
@@ -147,5 +87,65 @@ public static class LeagueEndpoints
         .WithSummary("Loads gameweek-by-gameweek points for every manager in a classic league, for a season-long comparison chart.");
 
         return group;
+    }
+
+    private static async Task<FplLeagueStandingsDto?> TryLoadStandingsAsync(
+        IFplLeagueService leagueService, int leagueId, CancellationToken ct)
+    {
+        try
+        {
+            return await leagueService.GetClassicLeagueStandingsAsync(leagueId, ct);
+        }
+        catch (Exception ex) when (EndpointHelpers.IsFplLoadFailure(ex))
+        {
+            return null;
+        }
+    }
+
+    private static IResult LeagueNotFound(int leagueId) => Results.NotFound(new
+    {
+        error = $"Couldn't load FPL league {leagueId}. Double-check the league ID from your league's URL " +
+                "(fantasy.premierleague.com/leagues/<id>/standings/c).",
+    });
+
+    /// <summary>
+    /// Runs <paramref name="loadTeam"/> for the top league entries with bounded concurrency.
+    /// A single team failing (private profile, transient error, timeout) is skipped so it
+    /// just doesn't appear in the comparison, rather than failing the whole league.
+    /// </summary>
+    private static async Task<IReadOnlyDictionary<int, T>> LoadPerTeamAsync<T>(
+        FplLeagueStandingsDto standings,
+        Func<int, CancellationToken, Task<T>> loadTeam,
+        CancellationToken ct)
+    {
+        var teamIds = standings.Standings.Results
+            .Take(MaxEntriesToCompare)
+            .Select(r => r.Entry)
+            .Distinct()
+            .ToList();
+
+        using var throttle = new SemaphoreSlim(MaxConcurrentTeamLoads);
+
+        var tasks = teamIds.Select(async teamId =>
+        {
+            await throttle.WaitAsync(ct);
+            try
+            {
+                return (TeamId: teamId, Ok: true, Value: await loadTeam(teamId, ct));
+            }
+            // A per-team HttpClient timeout surfaces as TaskCanceledException; skip that team,
+            // but let a genuine client cancellation (ct) propagate and end the request.
+            catch (Exception ex) when (EndpointHelpers.IsFplLoadFailure(ex) || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+            {
+                return (TeamId: teamId, Ok: false, Value: default(T)!);
+            }
+            finally
+            {
+                throttle.Release();
+            }
+        });
+
+        var results = await Task.WhenAll(tasks);
+        return results.Where(r => r.Ok).ToDictionary(r => r.TeamId, r => r.Value);
     }
 }
