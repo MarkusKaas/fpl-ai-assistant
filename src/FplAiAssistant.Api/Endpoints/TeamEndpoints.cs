@@ -1,13 +1,14 @@
-using System.Text.Json;
 using FplAiAssistant.Api.Data;
 using FplAiAssistant.Api.Models;
 using FplAiAssistant.Api.Services;
-using Microsoft.EntityFrameworkCore;
 
 namespace FplAiAssistant.Api.Endpoints;
 
 public static class TeamEndpoints
 {
+    /// <summary>How many upcoming fixtures feed the fixture-difficulty score.</summary>
+    private const int FixtureLookahead = 3;
+
     public static RouteGroupBuilder MapTeamEndpoints(this RouteGroupBuilder group)
     {
         group.MapGet("/{teamId:int}", async (
@@ -17,15 +18,13 @@ public static class TeamEndpoints
             IFplFixtureService fixtureService,
             IFplGameweekService gameweekService,
             ISquadAnalysisService analysisService,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
-            var pool = await db.Players.Include(p => p.Team).ToListAsync(ct);
+            var pool = await EndpointHelpers.LoadPlayerPoolAsync(db, ct);
             if (pool.Count == 0)
             {
-                return Results.Conflict(new
-                {
-                    error = "No player data loaded yet. Call POST /api/data/refresh first.",
-                });
+                return EndpointHelpers.NoPlayerData();
             }
 
             FplEntryInfoDto entryInfo;
@@ -36,7 +35,7 @@ public static class TeamEndpoints
                 entryInfo = await teamService.GetEntryInfoAsync(teamId, ct);
                 (gameweek, picks) = await teamService.GetCurrentPicksAsync(teamId, ct);
             }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
+            catch (Exception ex) when (EndpointHelpers.IsFplLoadFailure(ex))
             {
                 return Results.NotFound(new
                 {
@@ -46,10 +45,19 @@ public static class TeamEndpoints
             }
 
             var nextGameweek = await gameweekService.GetNextGameweekAsync(ct);
-            var fixturesByTeam = await fixtureService.GetUpcomingFixturesByTeamAsync(nextGameweek, count: 3, cancellationToken: ct);
+            var fixturesByTeam = await fixtureService.GetUpcomingFixturesByTeamAsync(nextGameweek, count: FixtureLookahead, cancellationToken: ct);
 
             var pickIds = new HashSet<int>(picks.Select(pick => pick.Element));
             var squadPlayers = pool.Where(p => pickIds.Contains(p.Id)).ToList();
+
+            if (squadPlayers.Count < pickIds.Count)
+            {
+                // A new signing the local DB doesn't know about yet — the dashboard still
+                // renders, just without that player; a data refresh fixes it.
+                loggerFactory.CreateLogger("TeamDashboard").LogInformation(
+                    "{Missing} of team {TeamId}'s picks aren't in the local player data; a refresh may be needed",
+                    pickIds.Count - squadPlayers.Count, teamId);
+            }
 
             var dashboard = analysisService.BuildDashboard(entryInfo, gameweek, picks, squadPlayers, pool, fixturesByTeam);
 
@@ -70,7 +78,7 @@ public static class TeamEndpoints
                 entryInfo = await teamService.GetEntryInfoAsync(teamId, ct);
                 history = await teamService.GetHistoryAsync(teamId, ct);
             }
-            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or JsonException)
+            catch (Exception ex) when (EndpointHelpers.IsFplLoadFailure(ex))
             {
                 return Results.NotFound(new
                 {
@@ -80,9 +88,7 @@ public static class TeamEndpoints
 
             var points = history
                 .OrderBy(h => h.Event)
-                .Select(h => new GameweekHistoryPoint(
-                    h.Event, h.Points, h.TotalPoints, h.OverallRank,
-                    h.TeamValueTenths / 10m, h.BankTenths / 10m, h.Transfers, h.TransferCost, h.PointsOnBench))
+                .Select(GameweekHistoryPoint.From)
                 .ToList();
 
             return Results.Ok(new TeamHistoryResponse(
