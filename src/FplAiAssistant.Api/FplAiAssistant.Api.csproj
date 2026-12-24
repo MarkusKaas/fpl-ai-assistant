@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>true</InvariantGlobalization>
     <RootNamespace>FplAiAssistant.Api</RootNamespace>
+    <!-- Lets `dotnet user-secrets set ...` store Azure OpenAI keys outside the repo (see README). -->
+    <UserSecretsId>fpl-ai-assistant-6d1c2f4e</UserSecretsId>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,6 +23,11 @@
 
     <!-- API exploration -->
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Lets the tests reach small internal helpers (e.g. question parsing) without making them public. -->
+    <InternalsVisibleTo Include="FplAiAssistant.Tests" />
   </ItemGroup>
 
 </Project>
