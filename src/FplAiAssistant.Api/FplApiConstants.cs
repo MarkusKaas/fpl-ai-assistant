@@ -65,8 +65,31 @@ public static class FplApiConstants
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// Sliding TTL used by services that cache FPL API responses in memory.
+    /// Official Premier League club crest CDN, keyed by each club's <c>code</c>
+    /// (distinct from its FPL <c>id</c>) — the same images fantasy.premierleague.com uses.
+    /// <c>{0}</c> = club code (int).
+    /// </summary>
+    public const string CrestUrlTemplate = "https://resources.premierleague.com/premierleague/badges/50/t{0}.png";
+
+    // ── Cache lifetimes ────────────────────────────────────────────────────────
+    // Each kind of data changes at a different rate, so each gets its own TTL.
+    // Failed fetches are never cached, so a transient FPL error doesn't stick.
+
+    /// <summary>
+    /// Default absolute TTL for cached FPL responses (bootstrap, fixtures).
     /// 15 minutes gives reasonably fresh data without hammering the API.
     /// </summary>
     public static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Manager profile and history. Only change when a gameweek's points are confirmed,
+    /// but a league page loads them for up to 30 managers at once — so they're worth caching.
+    /// </summary>
+    public static readonly TimeSpan EntryCacheTtl = TimeSpan.FromMinutes(5);
+
+    /// <summary>Picks for a *finished* gameweek never change, so they can be held much longer.</summary>
+    public static readonly TimeSpan PicksCacheTtl = TimeSpan.FromMinutes(30);
+
+    /// <summary>League standings change at most once per gameweek.</summary>
+    public static readonly TimeSpan LeagueCacheTtl = TimeSpan.FromMinutes(10);
 }
