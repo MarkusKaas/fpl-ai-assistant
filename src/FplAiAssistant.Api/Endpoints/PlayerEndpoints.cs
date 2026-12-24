@@ -6,15 +6,45 @@ namespace FplAiAssistant.Api.Endpoints;
 
 public static class PlayerEndpoints
 {
+    private const int DefaultTake = 20;
+    private const int MaxTake = 100;
+
     public static RouteGroupBuilder MapPlayerEndpoints(this RouteGroupBuilder group)
     {
-        group.MapGet("/", async (FplDbContext db, string? position, int? take, int? minPoints, decimal? maxPrice) =>
+        group.MapGet("/", async (
+            FplDbContext db,
+            string? position,
+            string? search,
+            string? sort,
+            int? take,
+            int? minPoints,
+            decimal? maxPrice,
+            CancellationToken ct) =>
         {
-            var query = db.Players.Include(p => p.Team).AsQueryable();
-
-            if (!string.IsNullOrWhiteSpace(position) && Enum.TryParse<Position>(position, true, out var parsed))
+            Position? parsedPosition = null;
+            if (!string.IsNullOrWhiteSpace(position))
             {
-                query = query.Where(p => p.Position == parsed);
+                if (!Enum.TryParse<Position>(position, ignoreCase: true, out var p) || !Enum.IsDefined(p))
+                {
+                    return Results.BadRequest(new { error = $"Unknown position '{position}'. Use one of: {string.Join(", ", Enum.GetNames<Position>())}." });
+                }
+                parsedPosition = p;
+            }
+
+            var query = db.Players.AsNoTracking();
+
+            if (parsedPosition is not null)
+            {
+                query = query.Where(p => p.Position == parsedPosition);
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                // Case-insensitive name search (SQLite's LIKE is case-insensitive for ASCII).
+                var pattern = $"%{search.Trim()}%";
+                query = query.Where(p =>
+                    EF.Functions.Like(p.WebName, pattern) ||
+                    EF.Functions.Like(p.FirstName + " " + p.SecondName, pattern));
             }
 
             if (minPoints is > 0)
@@ -27,28 +57,56 @@ public static class PlayerEndpoints
                 query = query.Where(p => p.Price <= maxPrice.Value);
             }
 
-            var effectiveTake = (take is null or <= 0) ? 20 : Math.Min(take.Value, 100);
+            var effectiveTake = (take is null or <= 0) ? DefaultTake : Math.Min(take.Value, MaxTake);
 
-            var players = await query
-                .OrderByDescending(p => p.Form)
-                .Take(effectiveTake)
+            // At most ~700 rows survive the filters, so sorting in memory is cheap — and it
+            // sidesteps SQLite's limited support for ordering by computed decimal expressions
+            // like points-per-million.
+            var rows = await query
                 .Select(p => new
                 {
                     p.Id,
                     p.WebName,
                     Team = p.Team!.ShortName,
-                    Position = p.Position.ToString(),
+                    p.Position,
                     p.Price,
                     p.TotalPoints,
                     p.Form,
                     p.SelectedByPercent,
                 })
-                .ToListAsync();
+                .ToListAsync(ct);
+
+            var sorted = (sort ?? "form").ToLowerInvariant() switch
+            {
+                "points" => rows.OrderByDescending(p => p.TotalPoints),
+                "price"  => rows.OrderByDescending(p => p.Price),
+                "value"  => rows.OrderByDescending(p => p.Price > 0 ? p.TotalPoints / p.Price : 0),
+                "owned"  => rows.OrderByDescending(p => p.SelectedByPercent),
+                _        => rows.OrderByDescending(p => p.Form),
+            };
+
+            var players = sorted
+                .ThenBy(p => p.WebName)
+                .Take(effectiveTake)
+                .Select(p => new
+                {
+                    p.Id,
+                    p.WebName,
+                    p.Team,
+                    Position = p.Position.ToString(),
+                    p.Price,
+                    p.TotalPoints,
+                    p.Form,
+                    p.SelectedByPercent,
+                    PointsPerMillion = p.Price > 0 ? Math.Round(p.TotalPoints / p.Price, 1) : 0m,
+                })
+                .ToList();
 
             return Results.Ok(players);
         })
         .WithName("GetPlayers")
-        .WithSummary("Lists players, optionally filtered by position (GK/Defender/Midfielder/Forward), minimum total points, maximum price, and capped by 'take'.");
+        .WithSummary("Lists players. Optional filters: position (Goalkeeper/Defender/Midfielder/Forward), " +
+                     "search (name), minPoints, maxPrice; sort = form (default) | points | price | value | owned; take ≤ 100.");
 
         return group;
     }
