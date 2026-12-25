@@ -9,9 +9,16 @@ namespace FplAiAssistant.Api.Models;
 /// </summary>
 public record AdviceRequest(
     [Required(AllowEmptyStrings = false, ErrorMessage = "Question must not be empty.")]
-    [StringLength(500, MinimumLength = 1, ErrorMessage = "Question must be between 1 and 500 characters.")]
+    [StringLength(AdviceRequest.MaxQuestionLength, MinimumLength = 1, ErrorMessage = "Question must be between 1 and 500 characters.")]
     string Question
-);
+)
+{
+    /// <summary>
+    /// Single source of truth for the question length limit — used by the endpoint,
+    /// the Azure OpenAI generator and (mirrored as maxlength) the dashboard input.
+    /// </summary>
+    public const int MaxQuestionLength = 500;
+}
 
 /// <summary>
 /// A slim snapshot of one player, passed to the advice generator as grounding context.
